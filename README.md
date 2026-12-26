@@ -97,9 +97,8 @@ This project bridges physical sensing and virtual modeling inside a closed-loop 
 | **Power & Ground** | `VIN` / `GND` | Common ground across ESP32, MQ135, NPN emitter, and 5V relay | Prevents floating logic references and brownouts |
 
 ### Electrical Safety & Design Protections
-- **3.3V ADC Voltage Scaling:** ESP32 GPIOs are strictly **3.3V logic** and not 5V-tolerant. The MQ135 analog output (0–5V) passes through a $10\text{ k}\Omega / 15\text{ k}\Omega$ divider:
-  $$V_{\text{ADC}} = V_{\text{MQ135}} \times \frac{15}{10 + 15} = 0.6\,V_{\text{MQ135}} \le 3.0\text{ V}$$
-  The firmware reverses this ratio (`adc_V * (25.0 / 15.0)`) after reading factory-calibrated millivolts via `analogReadMilliVolts()`.
+
+- **3.3V ADC Voltage Scaling:** ESP32 GPIOs are strictly **3.3V logic** and not 5V-tolerant. The MQ135 analog output (0–5V) passes through a $10\text{ k}\Omega / 15\text{ k}\Omega$ divider: $V_{\text{ADC}} = V_{\text{MQ135}} \times \frac{15}{10 + 15} = 0.6 \cdot V_{\text{MQ135}} \le 3.0\text{ V}$. The firmware reverses this ratio ($V_{\text{MQ135}} = V_{\text{ADC}} \times \frac{25}{15}$) after reading factory-calibrated millivolts via `analogReadMilliVolts()`.
 - **ADC1 Selection:** `GPIO 34` belongs to **ADC1**, avoiding ADC2 hardware conflicts that occur when the ESP32 Wi-Fi radio is active.
 - **Boot-Safe Relay Latching:** `digitalWrite(PIN_RELAY_FAN, LOW)` is executed *before* `pinMode(PIN_RELAY_FAN, OUTPUT)` so the NPN transistor stays OFF during power-on reset, eliminating startup relay chatter.
 
