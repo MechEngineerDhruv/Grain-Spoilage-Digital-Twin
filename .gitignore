@@ -1,0 +1,19 @@
+# Python & PyCharm
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+
+# Local SQLite DB & Runtime Digital Twin Config
+*.db
+*.db-wal
+*.db-shm
+cad_config.json
+cad_assets/
+
+# Secrets & OS Junk
+secrets.h
+.env
+.DS_Store
+Thumbs.db

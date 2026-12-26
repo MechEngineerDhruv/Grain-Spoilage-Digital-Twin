@@ -1,0 +1,383 @@
+import socket
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from nicegui import app, ui
+from plotly.subplots import make_subplots
+from scipy.signal import savgol_filter
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import confusion_matrix
+from sklearn.model_selection import LeaveOneGroupOut
+
+# --- Configuration ---
+HOST = "0.0.0.0"
+PORT = 5000
+DB_PATH = Path("grain_spoilage.db")
+CLASSES = ["Safe", "At risk", "Spoiling"]
+STATUS_COLORS = {"Safe": "#22c55e", "At risk": "#f59e0b", "Spoiling": "#ef4444"}
+
+
+# ==========================================
+# 1. SQLITE STORAGE & WI-FI TELEMETRY API
+# ==========================================
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                iso_time TEXT NOT NULL,
+                timestamp_ms INTEGER,
+                container_id TEXT NOT NULL,
+                crop TEXT NOT NULL,
+                moisture_level TEXT NOT NULL,
+                temp_C REAL,
+                rh_pct REAL,
+                hrs_above_65rh REAL,
+                mq135_V REAL,
+                mq135_delta_V REAL
+            )
+        """)
+        conn.commit()
+
+
+def get_local_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+@app.post("/telemetry")
+async def receive_telemetry(request: Request) -> JSONResponse:
+    """Wireless HTTP POST endpoint for ESP32 nodes."""
+    try:
+        pkt = await request.json()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                INSERT INTO telemetry (
+                    iso_time, timestamp_ms, container_id, crop, moisture_level,
+                    temp_C, rh_pct, hrs_above_65rh, mq135_V, mq135_delta_V
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                now_iso, pkt.get("timestamp_ms"), pkt["container_id"],
+                pkt["crop"], pkt.get("moisture_level", "unknown"),
+                pkt.get("temp_C"), pkt.get("rh_pct"), pkt.get("hrs_above_65rh"),
+                pkt.get("mq135_V"), pkt.get("mq135_delta_V")
+            ))
+            conn.commit()
+
+        print(f"[{now_iso}] {pkt['container_id']} | T={pkt['temp_C']}°C | "
+              f"RH={pkt['rh_pct']}% | MQ135 ΔV={pkt['mq135_delta_V']:+.3f}V")
+        return JSONResponse({"status": "ok"}, status_code=200)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+# ==========================================
+# 2. DATA PROCESSING & ML PIPELINE
+# ==========================================
+def generate_demo_trial_data(n_days: int = 90) -> pd.DataFrame:
+    """Synthetic 18-container dataset (2 crops x 3 moisture levels x 3 replicates)."""
+    rng = np.random.default_rng(42)
+    rows = []
+    for crop in ["groundnut", "green_gram"]:
+        for level in ["dry_control", "intermediate", "high"]:
+            for rep in range(1, 4):
+                cid = f"{crop[:2].upper()}_{level[:3].upper()}_{rep}"
+                days = np.arange(n_days, dtype=float)
+                temp_C = 28.0 + 1.5 * np.sin(days / 7.0) + rng.normal(0, 0.3, n_days)
+
+                if level == "dry_control":
+                    rh_pct = 52.0 + rng.normal(0, 1.2, n_days)
+                    mq_delta_V = 0.0005 * days + rng.normal(0, 0.008, n_days)
+                elif level == "intermediate":
+                    rh_pct = 63.0 + 0.08 * days + rng.normal(0, 1.5, n_days)
+                    mq_delta_V = 0.02 + 0.004 * days + 0.00015 * np.maximum(days - 35, 0) ** 2 + rng.normal(0, 0.015, n_days)
+                else:
+                    rh_pct = 72.0 + 0.12 * days + rng.normal(0, 1.8, n_days)
+                    mq_delta_V = 0.04 + 0.008 * days + 0.00045 * np.maximum(days - 12, 0) ** 2 + rng.normal(0, 0.02, n_days)
+
+                hrs_above_65 = np.cumsum((rh_pct >= 65.0).astype(float) * 24.0)
+                lab_label = np.full(n_days, "Safe", dtype=object)
+                if level == "intermediate":
+                    lab_label[days >= 35] = "At risk"
+                    lab_label[days >= 65] = "Spoiling"
+                elif level == "high":
+                    lab_label[days >= 10] = "At risk"
+                    lab_label[days >= 24] = "Spoiling"
+
+                for d in range(n_days):
+                    rows.append({
+                        "container_id": cid, "crop": crop, "moisture_level": level,
+                        "day": days[d], "temp_C": temp_C[d], "rh_pct": rh_pct[d],
+                        "hrs_above_65rh": hrs_above_65[d], "mq135_delta_V": mq_delta_V[d],
+                        "lab_class": lab_label[d],
+                    })
+    return pd.DataFrame(rows)
+
+
+DEMO_DF = generate_demo_trial_data(n_days=90)
+
+
+def load_live_sqlite_data() -> pd.DataFrame:
+    if not DB_PATH.exists():
+        return pd.DataFrame()
+    with sqlite3.connect(DB_PATH) as conn:
+        df = pd.read_sql_query("SELECT * FROM telemetry", conn)
+    if df.empty:
+        return df
+    df["dt"] = pd.to_datetime(df["iso_time"])
+    df["day"] = (df["dt"] - df.groupby("container_id")["dt"].transform("min")).dt.total_seconds() / 86400.0
+    return df
+
+
+def process_telemetry(df: pd.DataFrame, fallback_ctrl_mq_rate: float) -> pd.DataFrame:
+    df = df.sort_values(["container_id", "day"]).copy()
+    num_cols = ["temp_C", "rh_pct", "mq135_delta_V"]
+    df[num_cols] = df.groupby("container_id")[num_cols].transform(lambda s: s.interpolate().bfill().ffill())
+
+    def _smooth_and_rate(grp: pd.DataFrame) -> pd.DataFrame:
+        n = len(grp)
+        win = min(7, n if n % 2 == 1 else n - 1)
+        grp["mq_smooth_V"] = savgol_filter(grp["mq135_delta_V"], win, 2) if win >= 3 else grp["mq135_delta_V"]
+        if n >= 2 and grp["day"].nunique() > 1:
+            grp["mq_rate_V_day"] = np.gradient(grp["mq_smooth_V"], grp["day"])
+        else:
+            grp["mq_rate_V_day"] = 0.0
+        return grp
+
+    df = df.groupby("container_id", group_keys=False).apply(_smooth_and_rate)
+
+    ctrl = df[df["moisture_level"] == "dry_control"].groupby("crop")["mq_rate_V_day"].mean().to_dict()
+    df["ctrl_mq_rate_V_day"] = df["crop"].map(ctrl).fillna(fallback_ctrl_mq_rate)
+
+    cond_rh = df["rh_pct"] >= 65.0
+    cond_fast = df["mq_rate_V_day"] > df["ctrl_mq_rate_V_day"]
+    cond_double = df["mq_rate_V_day"] >= 2.0 * df["ctrl_mq_rate_V_day"]
+
+    spoil_raw = (cond_rh & cond_double).astype(int)
+    sustained = spoil_raw.groupby(df["container_id"]).transform(lambda s: s.rolling(3, min_periods=1).sum() >= 3)
+    df["stage1_class"] = np.where(sustained, "Spoiling", np.where(cond_rh | cond_fast, "At risk", "Safe"))
+    return df
+
+
+def run_stage2_loco_rf(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    d = df.copy()
+    d["crop_encoded"] = (d["crop"] == "groundnut").astype(int)
+    features = ["rh_pct", "temp_C", "hrs_above_65rh", "mq_smooth_V", "mq_rate_V_day", "crop_encoded"]
+    X, y, groups = d[features].values, d["lab_class"].values, d["container_id"].values
+
+    logo = LeaveOneGroupOut()
+    oof_preds = np.empty_like(y)
+    importances = []
+    for tr, te in logo.split(X, y, groups):
+        rf = RandomForestClassifier(n_estimators=150, max_depth=8, random_state=42, class_weight="balanced")
+        rf.fit(X[tr], y[tr])
+        oof_preds[te] = rf.predict(X[te])
+        importances.append(rf.feature_importances_)
+
+    feat_imp = pd.Series(np.mean(importances, axis=0), index=features).sort_values(ascending=True)
+    return pd.Series(oof_preds, index=d.index), feat_imp
+
+
+# ==========================================
+# 3. NICEGUI DASHBOARD
+# ==========================================
+@ui.page("/")
+def main_page() -> None:
+    ui.dark_mode().enable()
+    endpoint_url = f"http://{get_local_ip()}:{PORT}/telemetry"
+
+    state = {
+        "mode": "Live ESP32 Wi-Fi DB",
+        "fallback_ctrl_rate": 0.002,
+        "selected_crop": "All",
+        "selected_cid": None,
+        "df": pd.DataFrame(),
+    }
+
+    def refresh_data() -> None:
+        raw = load_live_sqlite_data() if state["mode"] == "Live ESP32 Wi-Fi DB" else DEMO_DF
+        state["df"] = process_telemetry(raw, state["fallback_ctrl_rate"]) if not raw.empty else pd.DataFrame()
+        if not state["df"].empty:
+            cids = sorted(state["df"]["container_id"].unique())
+            if state["selected_cid"] not in cids:
+                state["selected_cid"] = cids[0]
+        render_dashboard.refresh()
+
+    # --- Header ---
+    with ui.header().classes("items-center justify-between bg-slate-900 border-b border-slate-700 px-6"):
+        with ui.row().classes("items-center gap-3"):
+            ui.icon("grain", size="md").classes("text-emerald-400")
+            ui.label("Grain Spoilage Detection Dashboard (DHT22 + MQ135)").classes("text-lg font-bold")
+        ui.badge(f"POST {endpoint_url}", color="emerald").classes("text-xs px-3 py-1")
+
+    # --- Left Control Drawer ---
+    with ui.left_drawer(value=True).classes("bg-slate-900 border-r border-slate-800 p-4 gap-4"):
+        ui.label("Control Panel").classes("text-base font-semibold text-slate-200")
+        ui.radio(
+            ["Live ESP32 Wi-Fi DB", "Simulated 18-Container Trial"],
+            value=state["mode"],
+            on_change=lambda e: (state.update(mode=e.value), refresh_data()),
+        )
+        ui.number(
+            label="Fallback Dry-Control MQ135 Rate (V/day)",
+            value=state["fallback_ctrl_rate"],
+            min=0.0005, max=0.1, step=0.0005, format="%.4f",
+            on_change=lambda e: (state.update(fallback_ctrl_rate=float(e.value or 0.002)), refresh_data()),
+        ).classes("w-full")
+        ui.button("Refresh Now", icon="refresh", on_click=refresh_data).classes("w-full")
+        ui.button(
+            "Export Processed CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                state["df"].to_csv(index=False).encode("utf-8"),
+                "grain_spoilage_processed.csv",
+            ) if not state["df"].empty else ui.notify("No data to export", type="warning"),
+        ).props("outline").classes("w-full")
+
+    # --- Main Content ---
+    @ui.refreshable
+    def render_dashboard() -> None:
+        df = state["df"]
+        if df.empty:
+            with ui.card().classes("w-full p-6 bg-slate-800 border border-slate-700"):
+                ui.label(f"Waiting for wireless ESP32 packets at {endpoint_url}").classes("text-lg font-semibold")
+                ui.label("Power on your ESP32 node or switch to 'Simulated 18-Container Trial' in the sidebar.").classes("text-slate-400")
+            return
+
+        latest = df.groupby("container_id").tail(1).sort_values("container_id")
+
+        # KPI Row
+        with ui.row().classes("w-full grid grid-cols-2 md:grid-cols-4 gap-4 mb-4"):
+            kpis = [
+                ("Monitored Containers", len(latest), "text-blue-400"),
+                ("Safe", int((latest["stage1_class"] == "Safe").sum()), "text-emerald-400"),
+                ("At Risk", int((latest["stage1_class"] == "At risk").sum()), "text-amber-400"),
+                ("Spoiling", int((latest["stage1_class"] == "Spoiling").sum()), "text-red-400"),
+            ]
+            for title, val, color_cls in kpis:
+                with ui.card().classes("bg-slate-800 border border-slate-700 p-4"):
+                    ui.label(title).classes("text-xs uppercase tracking-wider text-slate-400")
+                    ui.label(str(val)).classes(f"text-3xl font-bold {color_cls}")
+
+        # Tabs
+        with ui.tabs().classes("w-full") as tabs:
+            t_board = ui.tab("Container Status Board")
+            t_charts = ui.tab("Container Telemetry")
+            t_ml = ui.tab("Stage 1 vs Stage 2 ML")
+
+        with ui.tab_panels(tabs, value=t_board).classes("w-full bg-transparent"):
+            # --- TAB 1: Status Board ---
+            with ui.tab_panel(t_board).classes("p-0 pt-4"):
+                crops = ["All"] + sorted(latest["crop"].unique().tolist())
+                ui.select(
+                    crops, label="Filter by Crop", value=state["selected_crop"],
+                    on_change=lambda e: (state.update(selected_crop=e.value), render_dashboard.refresh()),
+                ).classes("w-60 mb-4")
+
+                filtered = latest if state["selected_crop"] == "All" else latest[latest["crop"] == state["selected_crop"]]
+                with ui.grid(columns=3).classes("w-full gap-4"):
+                    for _, row in filtered.iterrows():
+                        status = row["stage1_class"]
+                        color = STATUS_COLORS[status]
+                        with ui.card().style(f"border-left: 6px solid {color};").classes("bg-slate-800 p-4"):
+                            with ui.row().classes("w-full justify-between items-center"):
+                                ui.label(row["container_id"]).classes("text-base font-bold")
+                                ui.label(status).style(f"background:{color};").classes("text-xs font-semibold text-white px-2 py-0.5 rounded-full")
+                            ui.label(f"Crop: {row['crop']} | Level: {row['moisture_level']}").classes("text-xs text-slate-400 mb-2")
+                            ui.html(
+                                f"<div class='text-sm leading-6'>"
+                                f"RH: <b>{row['rh_pct']:.1f}%</b> &nbsp;|&nbsp; Temp: <b>{row['temp_C']:.1f} °C</b><br/>"
+                                f"MQ135 ΔV: <b>{row['mq135_delta_V']:+.3f} V</b> &nbsp;|&nbsp; Rate: <b>{row['mq_rate_V_day']:.4f} V/day</b><br/>"
+                                f"Hrs ≥65% RH: <b>{row['hrs_above_65rh']:.0f} h</b>"
+                                f"</div>",
+                                sanitize=False,
+                            )
+
+            # --- TAB 2: Telemetry Charts ---
+            with ui.tab_panel(t_charts).classes("p-0 pt-4"):
+                cids = sorted(df["container_id"].unique().tolist())
+                ui.select(
+                    cids, label="Select Container", value=state["selected_cid"],
+                    on_change=lambda e: (state.update(selected_cid=e.value), render_dashboard.refresh()),
+                ).classes("w-64 mb-4")
+
+                cdf = df[df["container_id"] == state["selected_cid"]]
+                ctrl_val = cdf["ctrl_mq_rate_V_day"].iloc[0]
+
+                fig = make_subplots(
+                    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
+                    subplot_titles=("DHT22 Relative Humidity (%) & Temperature (°C)", "MQ135 Odour Shift (ΔV) & Daily Rise Rate"),
+                    specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+                )
+                fig.add_trace(go.Scatter(x=cdf["day"], y=cdf["rh_pct"], name="RH (%)", line=dict(color="#10b981", width=2)), row=1, col=1, secondary_y=False)
+                fig.add_hline(y=65.0, line_dash="dash", line_color="#f59e0b", annotation_text="65% Mould Risk", row=1, col=1, secondary_y=False)
+                fig.add_trace(go.Scatter(x=cdf["day"], y=cdf["temp_C"], name="Temp (°C)", line=dict(color="#f97316")), row=1, col=1, secondary_y=True)
+
+                fig.add_trace(go.Scatter(x=cdf["day"], y=cdf["mq_smooth_V"], name="MQ135 ΔV (V)", line=dict(color="#8b5cf6", width=2)), row=2, col=1, secondary_y=False)
+                fig.add_trace(go.Scatter(x=cdf["day"], y=cdf["mq_rate_V_day"], name="MQ135 Rate (V/day)", line=dict(color="#ef4444", dash="dot")), row=2, col=1, secondary_y=True)
+                fig.add_hline(y=2.0 * ctrl_val, line_dash="dash", line_color="#ef4444", annotation_text="2× Dry Control Rate", row=2, col=1, secondary_y=True)
+
+                fig.update_layout(height=620, template="plotly_dark", hovermode="x unified", margin=dict(t=40, b=30))
+                fig.update_xaxes(title_text="Storage Time (days)", row=2, col=1)
+                ui.plotly(fig).classes("w-full")
+
+            # --- TAB 3: Stage 1 vs Stage 2 ML ---
+            with ui.tab_panel(t_ml).classes("p-0 pt-4"):
+                if "lab_class" not in df.columns:
+                    ui.label("Stage 2 Random Forest validation requires laboratory labels (lab_class). Switch to Simulated mode to preview.").classes("text-slate-400")
+                else:
+                    rf_preds, feat_imp = run_stage2_loco_rf(df)
+
+                    def _metrics(y_true, y_pred):
+                        cm = confusion_matrix(y_true, y_pred, labels=CLASSES)
+                        return cm, cm[2, 2] / max(cm[2, :].sum(), 1) * 100.0, cm[0, 1:].sum() / max(cm[0, :].sum(), 1) * 100.0
+
+                    cm1, sc1, fa1 = _metrics(df["lab_class"], df["stage1_class"])
+                    cm2, sc2, fa2 = _metrics(df["lab_class"], rf_preds)
+
+                    with ui.grid(columns=2).classes("w-full gap-4"):
+                        with ui.card().classes("bg-slate-800 p-4"):
+                            ui.label("Stage 1: Transparent Rules").classes("text-base font-bold")
+                            ui.label(f"Spoiling Caught: {sc1:.1f}% | False Alarm Rate: {fa1:.1f}%").classes("text-sm text-slate-300 mb-2")
+                            f1 = px.imshow(cm1, x=CLASSES, y=CLASSES, text_auto=True, color_continuous_scale="Blues")
+                            f1.update_layout(template="plotly_dark", height=350, margin=dict(t=20, b=20))
+                            ui.plotly(f1).classes("w-full")
+
+                        with ui.card().classes("bg-slate-800 p-4"):
+                            ui.label("Stage 2: Random Forest (LOCO-CV)").classes("text-base font-bold")
+                            ui.label(f"Spoiling Caught: {sc2:.1f}% | False Alarm Rate: {fa2:.1f}%").classes("text-sm text-slate-300 mb-2")
+                            f2 = px.imshow(cm2, x=CLASSES, y=CLASSES, text_auto=True, color_continuous_scale="Greens")
+                            f2.update_layout(template="plotly_dark", height=350, margin=dict(t=20, b=20))
+                            ui.plotly(f2).classes("w-full")
+
+                    f_imp = px.bar(
+                        x=feat_imp.values, y=feat_imp.index, orientation="h",
+                        title="Random Forest Sensor Feature Importance",
+                        labels={"x": "Mean Decrease in Impurity", "y": "Feature"},
+                    )
+                    f_imp.update_layout(template="plotly_dark", height=360, margin=dict(t=40, b=20))
+                    ui.plotly(f_imp).classes("w-full mt-4")
+
+    render_dashboard()
+    refresh_data()
+
+    # Auto-refresh every 10 seconds when in Live Wi-Fi mode
+    ui.timer(10.0, lambda: refresh_data() if state["mode"] == "Live ESP32 Wi-Fi DB" else None)
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    init_db()
+    ui.run(host=HOST, port=PORT, title="Grain Spoilage Dashboard", reload=False)
