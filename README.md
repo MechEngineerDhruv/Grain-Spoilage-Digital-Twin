@@ -1,11 +1,14 @@
-# Grain Spoilage Cyber-Physical Digital Twin Hub
+<h1 align="center">Grain Spoilage Cyber-Physical Digital Twin Hub</h1>
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![NiceGUI](https://img.shields.io/badge/UI-NiceGUI%20%2F%20WebView2-10b981)
-![FastAPI](https://img.shields.io/badge/API-FastAPI%20%2B%20SQLite%20WAL-009688?logo=fastapi&logoColor=white)
-![ESP32](https://img.shields.io/badge/Edge-ESP32%20%2B%20FreeRTOS-E7352C?logo=espressif&logoColor=white)
-![Plotly 3D](https://img.shields.io/badge/3D%20Twin-Plotly%20WebGL%20%2F%20Ansys%20Turbo-3F4F75)
-![Scikit-Learn](https://img.shields.io/badge/ML-Random%20Forest%20(LOCO--CV)-F7931E?logo=scikitlearn&logoColor=white)
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/UI-NiceGUI%20%2F%20WebView2-10b981" alt="NiceGUI" />
+  <img src="https://img.shields.io/badge/API-FastAPI%20%2B%20SQLite%20WAL-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
+  <br>
+  <img src="https://img.shields.io/badge/Edge-ESP32%20%2B%20FreeRTOS-E7352C?logo=espressif&logoColor=white" alt="ESP32" />
+  <img src="https://img.shields.io/badge/3D%20Twin-Plotly%20WebGL%20%2F%20Ansys%20Turbo-3F4F75" alt="Plotly 3D" />
+  <img src="https://img.shields.io/badge/ML-Random%20Forest%20(LOCO--CV)-F7931E?logo=scikitlearn&logoColor=white" alt="Scikit-Learn" />
+</p>
 
 A bidirectional **cyber-physical Digital Twin** for post-harvest grain storage monitoring and automated spoilage mitigation—engineered for **groundnut** and **green gram**. The system links an ESP32 hardware sensor/actuator edge node to a standalone Windows desktop hub featuring ASABE D245.6 moisture sorption physics, live 3D CAD Ansys Turbo contour mapping, two-stage spoilage classification (transparent rules vs. Random Forest ML), and closed-loop aeration fan control.
 
