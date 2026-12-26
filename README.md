@@ -249,7 +249,7 @@ Built with **NiceGUI (native WebView2 window)** using static widget mounts and i
 ## 8. Repository Structure
 
 ```text
-grain-spoilage-digital-twin/
+Grain-Spoilage-Digital-Twin/
 ├── Arduino_Code/           # ESP32 DEVKIT V1 FreeRTOS firmware (.ino)
 ├── Python_Old_Version/     # Old Version of Python Code (.py)
 ├── CAD Model/              # Custom container 3D CAD exports (.stl / .obj)
@@ -273,8 +273,8 @@ grain-spoilage-digital-twin/
 ### Step 1: Launch the Desktop Digital Twin Hub
 ```powershell
 # Clone the repository
-git clone [https://github.com/MechEngineerDhruv/grain-spoilage-digital-twin.git](https://github.com/MechEngineerDhruv/grain-spoilage-digital-twin.git)
-cd grain-spoilage-digital-twin
+git clone [https://github.com/MechEngineerDhruv/Grain-Spoilage-Digital-Twin.git](https://github.com/MechEngineerDhruv/Grain-Spoilage-Digital-Twin.git)
+cd Grain-Spoilage-Digital-Twin
 
 # Create and activate a virtual environment
 python -m venv .venv
