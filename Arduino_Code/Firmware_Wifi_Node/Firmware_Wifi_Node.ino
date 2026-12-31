@@ -2,7 +2,7 @@
 ================================================================================
 PROJECT : Grain Spoilage Cyber-Physical Digital Twin Hub (ESP32 Edge Node)
 AUTHOR  : Dhruv UP — Dept. of Mechanical Engineering, Atria Institute of Technology
-MODULE  : firmware_wifi_node.ino (ESP32 Wi-Fi Telemetry & Closed-Loop Actuator Node)
+MODULE  : Firmware_Wifi_Node.ino (ESP32 Wi-Fi Telemetry & Closed-Loop Actuator Node)
 STACK   : C++ (Arduino Framework for ESP32) | FreeRTOS | WiFi + HTTPClient |
           DHT Sensor Library | 12-bit Calibrated ADC (`analogReadMilliVolts`)
 ================================================================================
@@ -36,12 +36,13 @@ cyber-physical Digital Twin across four deterministic subsystems:
        transistor on GPIO 23 (initialized LOW before OUTPUT to prevent boot
        chatter).
 
-  4. Non-Blocking FreeRTOS Fault & Alert Task (Core 1):
-     - Runs LED status/fault sequencing and buzzer timing in an independent
-       FreeRTOS task (`alertTask`, 10 ms tick). Because it is decoupled from
-       blocking Wi-Fi/HTTP calls, the Green -> Blue -> Red fault chaser stays
-       locked at 100 ms/step and fault chirps stay crisp at 40 ms even during
-       network outages or server restarts.
+  4. Non-Blocking FreeRTOS Alert & Standalone Fallback Task (Core 1):
+     - Starts before `WiFi.begin()` so LEDs cycle smoothly (100 ms/step, buzzer
+       silent) for up to 3 minutes while associating with Wi-Fi.
+     - Switches immediately to live Safe / At Risk / Spoiling alert LEDs as soon
+       as Wi-Fi connects, or after the 3-minute timeout in standalone mode—even
+       when the Python desktop hub is closed. Only sustained DHT22 sensor errors
+       trigger the runtime fault chaser and 40 ms buzzer chirp.
 
 HARDWARE & ELECTRICAL SAFETY NOTES
 ----------------------------------
@@ -72,6 +73,12 @@ CHANGELOG / REVISION HISTORY
          (`alertTask`) with 400 ms TCP connect timeout and decoupled sensor
          integration timing (`lastCalcMs` vs. `lastPostDoneMs`) so network
          outages never slow down fault LED cycling or stretch buzzer chirps.
+  v6.1 (2027-01-01) - Started `alertTask` before `WiFi.begin()` with silent
+         startup LED cycling and immediate return to alert LEDs on connect.
+  v6.2 (2027-01-01) - Made startup Wi-Fi wait non-blocking with a 3-minute
+         (`180000 ms`) LED-cycling window; switched to standalone live alert
+         LEDs after 3-minute timeout and when the Python desktop hub is closed;
+         added 3-sample consecutive DHT22 failure debounce for `faultSensor`.
 ================================================================================
 */
 
@@ -83,8 +90,8 @@ CHANGELOG / REVISION HISTORY
 // ==============================================================================
 // 0. WI-FI, SERVER & NODE CONFIGURATION (UPDATE BEFORE FLASHING)
 // ==============================================================================
-const char* WIFI_SSID  = "YOUR_WIFI_NAME";
-const char* WIFI_PASS  = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID  = "WIFI_SSID"; // Change to your WiFi SSID
+const char* WIFI_PASS  = "WIFI_PASSWORD"; // Change to your WiFi Password
 const char* SERVER_URL = "http://192.168.0.112:5000/telemetry";  // Match IP shown in NiceGUI header
 
 const char* CONTAINER_ID   = "GN_HIGH_01";
@@ -107,17 +114,20 @@ constexpr bool BUZZER_ACTIVE_LOW = false;
 // ==============================================================================
 // 2. TIMING & STAGE 1 SPOILAGE THRESHOLDS
 // ==============================================================================
-constexpr uint32_t SAMPLE_MS        = 1000UL;   // Telemetry sync interval (1000 ms = 1 Hz)
-constexpr uint32_t DHT_READ_MS      = 2000UL;   // DHT22 hardware minimum read interval (>= 2000 ms)
-constexpr uint32_t FAULT_LED_MS     = 100UL;    // Fault LED chaser step period (lower = faster)
-constexpr uint32_t WIFI_RETRY_MS    = 15000UL;  // Non-blocking Wi-Fi reconnect retry interval
-constexpr int32_t  HTTP_CONNECT_MS  = 400;      // Fast TCP connect timeout (prevents loop stalls)
-constexpr uint16_t HTTP_RESPONSE_MS = 800;      // HTTP response read timeout
+constexpr uint32_t SAMPLE_MS               = 1000UL;   // Telemetry sync interval (1000 ms = 1 Hz)
+constexpr uint32_t DHT_READ_MS             = 2000UL;   // DHT22 hardware minimum read interval (>= 2000 ms)
+constexpr uint32_t WIFI_STARTUP_TIMEOUT_MS = 180000UL; // 3-minute startup Wi-Fi connect window (ms)
+constexpr uint32_t WIFI_LED_MS             = 100UL;    // LED cycle step period while connecting to Wi-Fi (ms)
+constexpr uint32_t FAULT_LED_MS            = 100UL;    // LED cycle step period on DHT22 sensor fault (ms)
+constexpr uint32_t WIFI_RETRY_MS           = 15000UL;  // Non-blocking Wi-Fi reconnect retry interval (ms)
+constexpr int32_t  HTTP_CONNECT_MS         = 400;      // Fast TCP connect timeout (prevents loop stalls)
+constexpr uint16_t HTTP_RESPONSE_MS        = 800;      // HTTP response read timeout
 
 constexpr float    RH_RISK_THRESH_PCT = 65.0f;  // FAO/ASABE mould onset humidity threshold (%)
 constexpr float    CTRL_MQ_RATE_V_DAY = 0.002f; // Dry-control reference volatile rise rate (V/day)
 constexpr float    MQ_DEADBAND_V      = 0.015f; // 15 mV deadband suppresses 1 Hz ADC noise
 constexpr uint8_t  SUSTAINED_REQ      = 3;      // Consecutive samples required to latch Spoiling
+constexpr uint8_t  DHT_FAIL_LIMIT     = 3;      // Consecutive NaN reads before latching sensor fault
 
 // ==============================================================================
 // 3. GLOBAL RUNTIME & SHARED FREERTOS STATE
@@ -125,21 +135,26 @@ constexpr uint8_t  SUSTAINED_REQ      = 3;      // Consecutive samples required 
 DHT dht(PIN_DHT22, DHT22);
 enum RiskClass { SAFE = 0, AT_RISK = 1, SPOILING = 2 };
 
-// Shared state read by Core 1 FreeRTOS `alertTask` and written by `loop()`
+// Shared state read by Core 1 FreeRTOS `alertTask` and written by `setup()` / `loop()`
 volatile RiskClass currentRisk     = SAFE;
 volatile bool      buzzerMuted     = false;
-volatile bool      faultPostFailed = false;
-volatile bool      faultSensor     = false;
+volatile bool      wifiConnecting  = true;   // True during initial <= 3-min Wi-Fi connect window
+volatile bool      faultPostFailed = false;  // Logged to Serial; does NOT override alert LEDs
+volatile bool      faultSensor     = false;  // True after DHT_FAIL_LIMIT consecutive NaN reads
 
 // Telemetry loop state (owned exclusively by `loop()`)
-uint32_t lastPostDoneMs      = 0;  // Paces 1 s interval after each completed/failed POST
-uint32_t lastCalcMs          = 0;  // Tracks true elapsed time for dt_hours / dt_days integration
+uint32_t wifiStartMs         = 0;     // Timestamp when startup Wi-Fi connection began
+uint32_t lastPostDoneMs      = 0;     // Paces 1 s interval after each completed/failed cycle
+uint32_t lastCalcMs          = 0;     // Tracks true elapsed time for dt_hours / dt_days integration
 uint32_t lastWifiCheckMs     = 0;
 uint32_t lastDhtReadMs       = 0;
+bool     wasWifiConnected    = false; // Detects disconnected -> connected transitions
+bool     firstSamplePending  = true;  // Forces immediate sensor check at boot and on connect
 
 float    cachedTemp_C        = 25.0f;
 float    cachedRh_pct        = 50.0f;
 bool     dhtHasValidRead     = false;
+uint8_t  dhtFailCount        = 0;
 
 float    mq135Baseline_V     = 0.0f;
 float    prevMqDelta_V       = 0.0f;
@@ -150,26 +165,41 @@ bool     fanActive           = false;
 // ==============================================================================
 // 4. ACTUATOR DRIVERS & NON-BLOCKING FREERTOS ALERT TASK
 // ==============================================================================
+
+/**
+ * Drive the active buzzer pin, honoring `BUZZER_ACTIVE_LOW` polarity.
+ * @param on True to energize buzzer, false to silence.
+ */
 void writeBuzzer(bool on) {
   digitalWrite(PIN_BUZZER, (BUZZER_ACTIVE_LOW ? !on : on) ? HIGH : LOW);
 }
 
-// Low-side NPN transistor switch: HIGH saturates NPN -> pulls Active-LOW Relay IN to GND
+/**
+ * Control the 5V aeration fan via low-side NPN switch (HIGH saturates NPN ->
+ * pulls Active-LOW relay IN pin to GND).
+ * @param on True to turn fan ON, false to turn fan OFF.
+ */
 void writeFanRelay(bool on) {
   fanActive = on;
   digitalWrite(PIN_RELAY_FAN, on ? HIGH : LOW);
 }
 
+/**
+ * Illuminate the single LED corresponding to the current Stage 1 RiskClass.
+ * @param state SAFE (Green), AT_RISK (Blue/Yellow), or SPOILING (Red).
+ */
 void setStatusLEDs(RiskClass state) {
   digitalWrite(PIN_LED_SAFE,  state == SAFE     ? HIGH : LOW);
   digitalWrite(PIN_LED_RISK,  state == AT_RISK  ? HIGH : LOW);
   digitalWrite(PIN_LED_SPOIL, state == SPOILING ? HIGH : LOW);
 }
 
-/*
- * Dedicated FreeRTOS Task (10 ms tick, Core 1):
- * Keeps fault LED cycling (100 ms/step) and buzzer chirps (40 ms ON / 1960 ms OFF)
- * strictly deterministic even while `http.POST()` blocks during a Wi-Fi/server outage.
+/**
+ * Dedicated FreeRTOS Task (10 ms tick, Core 1, priority 2).
+ * - Cycles LEDs silently during the first 3 minutes while connecting to Wi-Fi.
+ * - Immediately displays steady Green / Blue-Yellow / Red alert LEDs once Wi-Fi
+ *   connects OR after the 3-minute timeout, even if the desktop hub is closed.
+ * - Cycles LEDs with a 40 ms chirp only on a sustained DHT22 sensor fault.
  */
 void alertTask(void* pvParameters) {
   (void)pvParameters;
@@ -177,42 +207,48 @@ void alertTask(void* pvParameters) {
   uint32_t lastBeepMs = 0;
   uint8_t  ledStep    = 0;
   bool     beepState  = false;
+  bool     wasCycling = false;
 
   for (;;) {
-    uint32_t nowMs   = millis();
-    RiskClass risk   = currentRisk;
-    bool isMuted     = buzzerMuted;
-    bool hasFault    = faultPostFailed || faultSensor || (WiFi.status() != WL_CONNECTED);
+    uint32_t  nowMs            = millis();
+    RiskClass risk             = currentRisk;
+    bool      isMuted          = buzzerMuted;
+    bool      isWifiConnecting = wifiConnecting;
+    bool      hasSensorFault   = !isWifiConnecting && faultSensor;
+    bool      cycleLeds        = isWifiConnecting || hasSensorFault;
 
     // --- LED Indicator Control ---
-    if (hasFault) {
-      // Fault mode: rapid Green -> Blue -> Red sequential chaser
-      if (nowMs - lastLedMs >= FAULT_LED_MS) {
-        lastLedMs = nowMs;
-        ledStep   = (ledStep + 1) % 3;
+    if (cycleLeds) {
+      uint32_t stepMs = isWifiConnecting ? WIFI_LED_MS : FAULT_LED_MS;
+      if (!wasCycling || (nowMs - lastLedMs >= stepMs)) {
+        lastLedMs  = nowMs;
+        ledStep    = wasCycling ? ((ledStep + 1) % 3) : 0;
+        wasCycling = true;
         digitalWrite(PIN_LED_SAFE,  ledStep == 0 ? HIGH : LOW);
         digitalWrite(PIN_LED_RISK,  ledStep == 1 ? HIGH : LOW);
         digitalWrite(PIN_LED_SPOIL, ledStep == 2 ? HIGH : LOW);
       }
     } else {
-      // Normal mode: steady RiskClass LED
+      // Connected, or 3-min standalone fallback: show live Safe / At Risk / Spoiling LED
+      wasCycling = false;
       setStatusLEDs(risk);
     }
 
     // --- Buzzer Pattern Control ---
-    if (isMuted) {
+    if (isMuted || isWifiConnecting) {
+      // Silent while muted or during the initial 3-minute Wi-Fi connection window
       beepState = false;
       writeBuzzer(false);
     } else if (risk == SPOILING) {
-      // High-priority spoilage alarm: 500 ms ON, 1500 ms OFF
+      // High-priority spoilage alarm: 500 ms ON, 1500 ms OFF (works online & standalone)
       uint32_t interval = beepState ? 500UL : 1500UL;
       if (nowMs - lastBeepMs >= interval) {
         lastBeepMs = nowMs;
         beepState  = !beepState;
         writeBuzzer(beepState);
       }
-    } else if (hasFault) {
-      // Diagnostic fault chirp: crisp 40 ms ON, 1960 ms OFF
+    } else if (hasSensorFault) {
+      // Sensor-only diagnostic chirp: crisp 40 ms ON, 1960 ms OFF
       uint32_t interval = beepState ? 40UL : 1960UL;
       if (nowMs - lastBeepMs >= interval) {
         lastBeepMs = nowMs;
@@ -231,19 +267,30 @@ void alertTask(void* pvParameters) {
 // ==============================================================================
 // 5. SENSOR CONDITIONING & BIDIRECTIONAL WI-FI TELEMETRY
 // ==============================================================================
+
+/**
+ * Sample MQ135 analog voltage (16x averaged eFuse-calibrated mV) and invert
+ * the 10 kOhm / 15 kOhm voltage divider scaling.
+ * @return Reconstructed MQ135 sensor voltage in Volts (0..5V range).
+ */
 float readMQ135Voltage_V() {
   uint32_t sumMv = 0;
   for (int i = 0; i < 16; ++i) {
-    sumMv += analogReadMilliVolts(PIN_MQ135_ADC);  // Factory eFuse-calibrated mV read
+    sumMv += analogReadMilliVolts(PIN_MQ135_ADC);
   }
   float adc_V = (sumMv / 16.0f) / 1000.0f;
-  return adc_V * (25.0f / 15.0f);  // Invert R2=10 kOhm / R3=15 kOhm voltage divider
+  return adc_V * (25.0f / 15.0f);  // Invert R2=10 kOhm / R3=15 kOhm divider
 }
 
+/**
+ * POST JSON telemetry to the local NiceGUI/FastAPI hub and apply returned
+ * `buzzer_muted` and `fan_on` closed-loop commands. Failures are logged to
+ * Serial without interrupting live alert LEDs.
+ * @param payload Serialized JSON telemetry string.
+ */
 void sendTelemetryWiFi(const String& payload) {
   if (WiFi.status() != WL_CONNECTED) {
     faultPostFailed = true;
-    Serial.println("Wi-Fi disconnected; skipping POST.");
     return;
   }
 
@@ -276,7 +323,8 @@ void sendTelemetryWiFi(const String& payload) {
                   buzzerMuted ? "YES" : "NO", fanActive ? "ON" : "OFF");
   } else {
     faultPostFailed = true;
-    Serial.printf("POST Failed (%d)\n", httpCode);
+    Serial.printf("POST Failed (%d) | Hub offline — alert LEDs active | RH=%.1f%% T=%.1fC\n",
+                  httpCode, cachedRh_pct, cachedTemp_C);
   }
   http.end();
 }
@@ -306,48 +354,78 @@ void setup() {
   dht.begin();
   mq135Baseline_V = readMQ135Voltage_V();
 
-  // Connect to local Wi-Fi AP (bounded 15 s startup timeout)
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("Connecting to Wi-Fi");
-  uint32_t startMs = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < 15000UL) {
-    delay(250);
-    Serial.print(".");
-  }
-  bool connected = (WiFi.status() == WL_CONNECTED);
-  faultPostFailed = !connected;
-  Serial.println(connected ? "\nWi-Fi Connected!" : "\nWi-Fi Timeout (entering fault chaser)");
-
-  uint32_t nowMs = millis();
-  lastPostDoneMs = nowMs;
-  lastCalcMs     = nowMs;
+  // Start non-blocking 3-minute Wi-Fi association while alertTask cycles LEDs
+  uint32_t nowMs   = millis();
+  wifiStartMs      = nowMs;
+  lastWifiCheckMs  = nowMs;
+  lastPostDoneMs   = nowMs;
+  lastCalcMs       = nowMs;
+  wifiConnecting   = true;
+  wasWifiConnected = false;
 
   // Launch independent FreeRTOS alert task on Core 1 (priority 2)
   xTaskCreatePinnedToCore(alertTask, "AlertTask", 2048, nullptr, 2, nullptr, 1);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("Connecting to Wi-Fi (cycling LEDs for up to 3 min)...");
 }
 
 void loop() {
-  uint32_t nowMs = millis();
+  uint32_t nowMs            = millis();
+  bool     wifiNowConnected = (WiFi.status() == WL_CONNECTED);
 
-  // Non-blocking Wi-Fi auto-reconnect
-  if (WiFi.status() != WL_CONNECTED && (nowMs - lastWifiCheckMs >= WIFI_RETRY_MS)) {
-    lastWifiCheckMs = nowMs;
-    WiFi.reconnect();
+  // --- Non-Blocking Startup 3-Minute Wi-Fi Window & Runtime Reconnect ---
+  if (wifiConnecting) {
+    if (wifiNowConnected) {
+      // Connected before 3-min timeout: exit LED cycle immediately
+      wifiConnecting     = false;
+      wasWifiConnected   = true;
+      faultPostFailed    = false;
+      firstSamplePending = true;
+      Serial.println("\nWi-Fi Connected! Switching LEDs to live alert status.");
+    } else if (nowMs - wifiStartMs >= WIFI_STARTUP_TIMEOUT_MS) {
+      // 3 minutes elapsed without Wi-Fi: fall back to standalone alert LEDs
+      wifiConnecting     = false;
+      wasWifiConnected   = false;
+      faultPostFailed    = true;
+      firstSamplePending = true;
+      Serial.println("\nWi-Fi 3-min timeout — switching to standalone alert LED mode.");
+    } else if (nowMs - lastWifiCheckMs >= WIFI_RETRY_MS) {
+      // Periodically kick Wi-Fi during the 3-minute window in case AP boots late
+      lastWifiCheckMs = nowMs;
+      Serial.print(".");
+      WiFi.reconnect();
+    }
+  } else {
+    // Post-startup runtime: keep alert LEDs active while reconnecting quietly if needed
+    if (wifiNowConnected && !wasWifiConnected) {
+      faultPostFailed    = false;
+      firstSamplePending = true;
+      Serial.println("Wi-Fi Reconnected!");
+    }
+    wasWifiConnected = wifiNowConnected;
+
+    if (!wifiNowConnected && (nowMs - lastWifiCheckMs >= WIFI_RETRY_MS)) {
+      lastWifiCheckMs = nowMs;
+      WiFi.reconnect();
+    }
   }
 
-  // Wait SAMPLE_MS after the previous POST finished before sampling/sending again
-  if (nowMs - lastPostDoneMs < SAMPLE_MS) {
-    delay(10);  // Yield cleanly to FreeRTOS scheduler
+  // Wait SAMPLE_MS between sensing/telemetry cycles (bypassed right after connect/timeout)
+  if (!firstSamplePending && (nowMs - lastPostDoneMs < SAMPLE_MS)) {
+    vTaskDelay(pdMS_TO_TICKS(10));  // Yield cleanly to FreeRTOS scheduler
     return;
   }
+  firstSamplePending = false;
 
   // True elapsed time since last sensor integration (unaffected by HTTP latency)
-  float dt_hours = (nowMs - lastCalcMs) / 3600000.0f;
+  uint32_t dt_ms = nowMs - lastCalcMs;
+  float dt_hours = dt_ms / 3600000.0f;
   float dt_days  = dt_hours / 24.0f;
   lastCalcMs     = nowMs;
 
-  // 1. Poll DHT22 at most every 2000 ms (cache between 1 Hz telemetry packets)
+  // 1. Poll DHT22 at most every 2000 ms (runs during startup too so risk state is ready)
   if (!dhtHasValidRead || (nowMs - lastDhtReadMs >= DHT_READ_MS)) {
     float r = dht.readHumidity();
     float t = dht.readTemperature();
@@ -355,12 +433,16 @@ void loop() {
       cachedRh_pct    = r;
       cachedTemp_C    = t;
       dhtHasValidRead = true;
+      dhtFailCount    = 0;
       faultSensor     = false;
       lastDhtReadMs   = nowMs;
     } else {
-      faultSensor = true;
+      if (dhtFailCount < 255) dhtFailCount++;
+      if (dhtFailCount >= DHT_FAIL_LIMIT) {
+        faultSensor = true;
+      }
       if (!dhtHasValidRead) {
-        Serial.println("{\"error\":\"DHT22_READ_FAILED\"}");
+        if (faultSensor) Serial.println("{\"error\":\"DHT22_READ_FAILED\"}");
         lastPostDoneMs = millis();
         return;
       }
@@ -377,7 +459,8 @@ void loop() {
   if (fabsf(mqDiff) < MQ_DEADBAND_V) {
     mqDiff = 0.0f;
   }
-  float mq_rate_V_day = (dt_days > 0.0f) ? (mqDiff / dt_days) : 0.0f;
+  // Guard against tiny dt on immediate post-connect sample inflating V/day rate
+  float mq_rate_V_day = (dt_ms >= 500UL && dt_days > 0.0f) ? (mqDiff / dt_days) : 0.0f;
   prevMqDelta_V       = mq_delta_V;
 
   // 3. Stage 1 Edge Spoilage Rules
@@ -413,9 +496,16 @@ void loop() {
     buzzerMuted ? "true" : "false", fanActive ? "true" : "false"
   );
 
-  // 5. Transmit telemetry and apply returned actuator commands
-  sendTelemetryWiFi(String(jsonBuf));
+  // 5. Transmit telemetry once startup wait completes (skip quietly while offline)
+  if (!wifiConnecting) {
+    if (wifiNowConnected) {
+      sendTelemetryWiFi(String(jsonBuf));
+    } else {
+      Serial.printf("Standalone Mode | RH=%.1f%% T=%.1fC | Risk=%s | Fan=%s\n",
+                    rh_pct, temp_C, riskStr, fanActive ? "ON" : "OFF");
+    }
+  }
 
-  // Reset post-completion timer so retries wait a full SAMPLE_MS
+  // Reset post-completion timer so the next cycle waits a full SAMPLE_MS
   lastPostDoneMs = millis();
 }

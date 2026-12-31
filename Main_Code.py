@@ -14,43 +14,44 @@ grain storage monitoring (groundnut and green gram). It links physical ESP32
 sensor nodes (DHT22 Temp/RH + MQ135 headspace gas + 5V aeration relay + buzzer)
 to a local biophysical and machine-learning desktop hub across five subsystems:
 
-  1. Non-Blocking Bidirectional Wi-Fi Telemetry API (FastAPI + SQLite WAL):
-     - Exposes POST /telemetry on LAN port 5000.
-     - Executes SQLite writes off the asyncio event loop (`run.io_bound`) with
+1. Non-Blocking Bidirectional Wi-Fi Telemetry API (FastAPI + SQLite WAL):
+  - Exposes POST /telemetry on LAN port 5000.
+  - Executes SQLite writes off the asyncio event loop (`run.io_bound`) with
        WAL journaling and a 10 s busy timeout so 1 Hz ESP32 packets receive
        sub-50 ms HTTP 200 OK responses containing closed-loop actuator commands
        (`fan_on`, `buzzer_muted`).
 
-  2. Vectorized Biophysical Digital Twin Engine (ASABE D245.6 + RSSL):
-     - Converts headspace Relative Humidity (%) and Temperature (°C) into
+2. Vectorized Biophysical Digital Twin Engine (ASABE D245.6 + RSSL):
+- Converts headspace Relative Humidity (%) and Temperature (°C) into
        estimated Kernel Equilibrium Moisture Content (% wet basis) using the
        Modified Henderson sorption isotherm with crop-specific constants.
-     - Computes Remaining Safe Storage Life (RSSL, days) from water activity
+- Computes Remaining Safe Storage Life (RSSL, days) from water activity
        (aw = RH / 100), thermal acceleration, cumulative exposure >= 65% RH,
        and headspace volatile odour rise rate (V/day).
 
-  3. Persistent 3D CAD Digital Twin & Live Ansys Turbo Contour Engine:
-     - Parses Binary/ASCII .STL (with vertex welding) and Wavefront .OBJ CAD
+3. Persistent 3D CAD Digital Twin & Live Ansys Turbo Contour Engine:
+- Parses Binary/ASCII .STL (with vertex welding) and Wavefront .OBJ CAD
        models without external 3D libraries, caps display density at 8,000
        triangles, applies vectorized XYZ Euler rotations to both custom CAD
-       and default geometries, and maps live ESP32 RH %, Temp °C, or MQ135 ΔV
-       onto an Ansys/Fluent-style Turbo contour updated in place.
-     - Anchors `cad_assets/` and `cad_config.json` to the script directory so
+       and closed triangulated default cylinders, and maps live ESP32 RH %,
+       Temp °C, or MQ135 ΔV onto an Ansys/Fluent-style Turbo contour updated
+       in place via 1D `go.Mesh3d` vertex `hovertext`.
+- Anchors `cad_assets/` and `cad_config.json` to the script directory so
        uploaded CAD models, 3-axis orientations, and contour settings always
        persist across restarts.
 
-  4. Cached Two-Stage Spoilage Detection Pipeline (Rules vs. Random Forest):
-     - Stage 1 (Transparent Rules): Savitzky-Golay smoothing of MQ135 shift
+4. Cached Two-Stage Spoilage Detection Pipeline (Rules vs. Random Forest):
+- Stage 1 (Transparent Rules): Savitzky-Golay smoothing of MQ135 shift
        (ΔV), daily derivative (V/day), and sustained >= 65% RH + 2x dry-control
        odour rate thresholds.
-     - Stage 2 (Random Forest ML): 150-tree class-balanced Random Forest for
+- Stage 2 (Random Forest ML): 150-tree class-balanced Random Forest for
        live confidence probabilities, plus cached Leave-One-Container-Out
        Cross-Validation (LOCO-CV) executed off the main UI loop.
 
-  5. In-Place Native Desktop UI (Zero WebGL Leaks / Zero Flicker):
-     - Builds all Plotly figures, sliders, dropdowns, and the CAD uploader once
+5. In-Place Native Desktop UI (Zero WebGL Leaks / Zero Flicker):
+- Builds all Plotly figures, sliders, dropdowns, and the CAD uploader once
        and updates them in place (`update_figure`).
-     - Tracks SQLite `MAX(id)` and render-state keys to skip idle redraws while
+- Tracks SQLite `MAX(id)` and render-state keys to skip idle redraws while
        preserving 3D camera orbit (`uirevision`) and uninterrupted slider drags.
 
 CHANGELOG / REVISION HISTORY
@@ -73,6 +74,19 @@ CHANGELOG / REVISION HISTORY
           strip + bench-sensitivity scale + MQ135 contour, always-visible
           3-axis orientation for both custom CAD and default bin, and
           script-anchored config persistence.
+  v11.1 (2027-01-01) - Fixed literal `%{surfacecolor:.2f}` hover tooltip bug in
+          3D Digital Twin viewport by passing pre-formatted per-vertex/grid
+          string arrays via `text` and referencing `%{text}` in `hovertemplate`
+          for both default `go.Surface` and custom `go.Mesh3d` CAD views.
+  v11.2 (2027-01-01) - Replaced `hovertemplate` with `hoverinfo="text"` and
+          pre-rendered per-vertex / 2D-grid HTML tooltip strings on 3D contour
+          traces (`go.Surface` and `go.Mesh3d`) to bypass Plotly.js `gl3d`
+          leaving `%{text}` unexpanded.
+  v11.3 (2027-01-01) - Replaced `go.Surface` default cylinder with a closed
+          triangulated `go.Mesh3d` builder (`_build_cylinder_mesh`) and unified
+          1D per-vertex `hovertext` + `hoverinfo="text"` across default and
+          custom CAD meshes to eliminate 2D-list string flattening (random
+          single-letter hover tooltips).
 ================================================================================
 """
 
@@ -278,22 +292,6 @@ def rotate_vertices_deg(verts: np.ndarray, rx_deg: float, ry_deg: float, rz_deg:
     return np.round(verts @ R_total.T, 4)
 
 
-def rotate_surface_grid_deg(
-    X: np.ndarray, Y: np.ndarray, Z: np.ndarray, rx_deg: float, ry_deg: float, rz_deg: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Apply 3D Euler rotation to a parametric Surface meshgrid (for the default cylinder)."""
-    if rx_deg == 0.0 and ry_deg == 0.0 and rz_deg == 0.0:
-        return X, Y, Z
-    shape = X.shape
-    pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1).astype(np.float32)
-    pts_rot = rotate_vertices_deg(pts, rx_deg, ry_deg, rz_deg)
-    return (
-        pts_rot[:, 0].reshape(shape),
-        pts_rot[:, 1].reshape(shape),
-        pts_rot[:, 2].reshape(shape),
-    )
-
-
 def save_cad_config() -> None:
     """Persist custom CAD filename, orientation angles, and colormap settings to cad_config.json."""
     cfg = {
@@ -396,13 +394,61 @@ def make_empty_dark_figure(height: int = 210) -> go.Figure:
     return fig
 
 
+def _build_cylinder_mesh(
+    radius: float, z_min: float, z_max: float, n_theta: int = 36, n_z: int = 14
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a closed triangulated 3D cylinder (verts, i, j, k) for 1D go.Mesh3d rendering."""
+    theta = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False, dtype=np.float32)
+    z_vals = np.linspace(z_min, z_max, n_z, dtype=np.float32)
+    T, Z = np.meshgrid(theta, z_vals)
+
+    # Side-wall vertices plus bottom/top cap centers so radial contours show across the top face
+    wall_verts = np.column_stack([
+        (radius * np.cos(T)).ravel(),
+        (radius * np.sin(T)).ravel(),
+        Z.ravel(),
+    ]).astype(np.float32)
+    cap_centers = np.array([[0.0, 0.0, z_min], [0.0, 0.0, z_max]], dtype=np.float32)
+    verts = np.vstack([wall_verts, cap_centers])
+
+    i_idx, j_idx, k_idx = [], [], []
+    for r in range(n_z - 1):
+        row0 = r * n_theta
+        row1 = (r + 1) * n_theta
+        for c in range(n_theta):
+            c_next = (c + 1) % n_theta
+            v00, v01 = row0 + c, row0 + c_next
+            v10, v11 = row1 + c, row1 + c_next
+            i_idx.extend([v00, v00])
+            j_idx.extend([v01, v11])
+            k_idx.extend([v11, v10])
+
+    # Cap bottom and top faces with outward-facing triangle winding
+    bot_center = n_z * n_theta
+    top_center = bot_center + 1
+    top_row = (n_z - 1) * n_theta
+    for c in range(n_theta):
+        c_next = (c + 1) % n_theta
+        i_idx.append(bot_center); j_idx.append(c_next);      k_idx.append(c)
+        i_idx.append(top_center); j_idx.append(top_row + c); k_idx.append(top_row + c_next)
+
+    return (
+        verts,
+        np.asarray(i_idx, dtype=np.int32),
+        np.asarray(j_idx, dtype=np.int32),
+        np.asarray(k_idx, dtype=np.int32),
+    )
+
+
 def make_3d_container_twin(rh_pct: float, temp_C: float, mq_delta_V: float, emc_wb: float,
                            status: str, fan_on: bool, crop: str) -> go.Figure:
-    """Render rotated 3D CAD mesh or default cylinder with live Ansys Turbo contours."""
+    """Render rotated 3D CAD mesh or closed default cylinder using unified 1D Mesh3d hovertext."""
     status_hex = STATUS_META[status]["hex"]
     mode = CAD_STATE.get("color_mode", "turbo_rh")
     bench = bool(CAD_STATE.get("bench_scale", False))
     rx, ry, rz = CAD_STATE["rot_x_deg"], CAD_STATE["rot_y_deg"], CAD_STATE["rot_z_deg"]
+    # Match decimal precision to the active scalar field (3 decimals for MQ135 ΔV, 2 for RH/Temp)
+    val_fmt = ".3f" if mode == "turbo_mq" else ".2f"
     fig = go.Figure()
 
     def _compute_ansys_field(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, float, float, str]:
@@ -436,71 +482,88 @@ def make_3d_container_twin(rh_pct: float, temp_C: float, mq_delta_V: float, emc_
         verts_rot = rotate_vertices_deg(verts_base, rx, ry, rz)
         vx, vy, vz = verts_rot[:, 0], verts_rot[:, 1], verts_rot[:, 2]
         z_top = float(vz.max())
+        cad_name = CAD_STATE["original_name"] or "Custom CAD"
 
         mesh_kwargs: dict[str, Any] = dict(
             x=vx, y=vy, z=vz, i=i_idx, j=j_idx, k=k_idx,
             opacity=0.92, flatshading=False,
             lighting=dict(ambient=0.55, diffuse=0.80, specular=0.35, roughness=0.45),
             lightposition=dict(x=100, y=200, z=150),
-            name=CAD_STATE["original_name"] or "Custom CAD Twin",
+            hoverinfo="text",
+            name=cad_name,
         )
 
         if mode == "solid":
+            solid_lbl = f"<b>{cad_name}</b><br>Status: {status}<br>RH: {rh_pct:.1f}% | Temp: {temp_C:.1f} °C"
             mesh_kwargs["color"] = status_hex
-            mesh_kwargs["hovertemplate"] = (
-                f"<b>{CAD_STATE['original_name'] or 'Custom CAD'}</b><br>"
-                f"Status: {status}<br>RH: {rh_pct:.1f}% | Temp: {temp_C:.1f} °C<extra></extra>"
-            )
+            mesh_kwargs["hovertext"] = [solid_lbl] * len(vx)
         else:
             field_vals, cmin, cmax, unit_lbl = _compute_ansys_field(vx, vy, vz)
+            # 1D per-vertex hovertext avoids Plotly.js gl3d hovertemplate & 2D-grid flattening bugs
             mesh_kwargs.update(
                 intensity=field_vals,
                 intensitymode="vertex",
+                hovertext=[
+                    f"<b>{cad_name}</b><br>Local {unit_lbl}: {v:{val_fmt}}<br>Est. EMC: {emc_wb:.1f}% wb"
+                    for v in field_vals
+                ],
                 colorscale="Turbo",
                 cmin=cmin, cmax=cmax,
                 showscale=True,
                 colorbar={**colorbar_cfg, "title": unit_lbl},
-                hovertemplate=(
-                    f"<b>{CAD_STATE['original_name'] or 'Custom CAD'}</b><br>"
-                    f"Local {unit_lbl}: %{{intensity:.2f}}<br>"
-                    f"Est. EMC: {emc_wb:.1f}% wb<extra></extra>"
-                ),
             )
 
         fig.add_trace(go.Mesh3d(**mesh_kwargs))
         probe_z, cone_z = z_top + 0.18, z_top + 0.30
     else:
-        # Default cylinder centered at Z=0 so XYZ rotations pivot cleanly about center
-        theta = np.linspace(0, 2 * np.pi, 36)
-        z_grain = np.linspace(-0.50, 0.22, 14)
-        T_g, Z_g = np.meshgrid(theta, z_grain)
-        X_g, Y_g, Z_g_rot = rotate_surface_grid_deg(np.cos(T_g), np.sin(T_g), Z_g, rx, ry, rz)
+        # Closed triangulated grain bed + translucent headspace rendered as 1D Mesh3d
+        v_grain_base, i_g, j_g, k_g = _build_cylinder_mesh(1.0, -0.50, 0.22, n_theta=36, n_z=14)
+        v_grain = rotate_vertices_deg(v_grain_base, rx, ry, rz)
+        gx, gy, gz = v_grain[:, 0], v_grain[:, 1], v_grain[:, 2]
 
-        z_air = np.linspace(0.22, 0.50, 5)
-        T_a, Z_a = np.meshgrid(theta, z_air)
-        X_a, Y_a, Z_a_rot = rotate_surface_grid_deg(np.cos(T_a), np.sin(T_a), Z_a, rx, ry, rz)
+        v_air_base, i_a, j_a, k_a = _build_cylinder_mesh(1.0, 0.22, 0.50, n_theta=36, n_z=4)
+        v_air = rotate_vertices_deg(v_air_base, rx, ry, rz)
+        ax, ay, az = v_air[:, 0], v_air[:, 1], v_air[:, 2]
+
+        grain_kwargs: dict[str, Any] = dict(
+            x=gx, y=gy, z=gz, i=i_g, j=j_g, k=k_g,
+            opacity=0.92, flatshading=False,
+            lighting=dict(ambient=0.55, diffuse=0.80, specular=0.35, roughness=0.45),
+            lightposition=dict(x=100, y=200, z=150),
+            hoverinfo="text",
+            name=f"{crop.title()} Grain Bed",
+        )
 
         if mode == "solid":
-            fig.add_trace(go.Surface(
-                x=X_g, y=Y_g, z=Z_g_rot, surfacecolor=np.full_like(Z_g_rot, emc_wb),
-                colorscale=[[0, status_hex], [1, status_hex]], showscale=False, opacity=0.88,
-                hovertemplate=f"<b>{crop.title()} Grain Bed</b><br>Est. EMC: {emc_wb:.1f}% wb<extra></extra>",
-            ))
+            solid_lbl = f"<b>{crop.title()} Grain Bed</b><br>Est. EMC: {emc_wb:.1f}% wb"
+            grain_kwargs["color"] = status_hex
+            grain_kwargs["hovertext"] = [solid_lbl] * len(gx)
         else:
-            field_g, cmin, cmax, unit_lbl = _compute_ansys_field(X_g, Y_g, Z_g_rot)
-            fig.add_trace(go.Surface(
-                x=X_g, y=Y_g, z=Z_g_rot, surfacecolor=field_g,
-                colorscale="Turbo", cmin=cmin, cmax=cmax, showscale=True,
-                colorbar={**colorbar_cfg, "title": unit_lbl}, opacity=0.92,
-                hovertemplate=f"<b>{crop.title()} Grain Bed</b><br>Local {unit_lbl}: %{{surfacecolor:.2f}}<extra></extra>",
-            ))
+            field_g, cmin, cmax, unit_lbl = _compute_ansys_field(gx, gy, gz)
+            grain_kwargs.update(
+                intensity=field_g,
+                intensitymode="vertex",
+                hovertext=[
+                    f"<b>{crop.title()} Grain Bed</b><br>Local {unit_lbl}: {v:{val_fmt}}<br>Est. EMC: {emc_wb:.1f}% wb"
+                    for v in field_g
+                ],
+                colorscale="Turbo",
+                cmin=cmin, cmax=cmax,
+                showscale=True,
+                colorbar={**colorbar_cfg, "title": unit_lbl},
+            )
 
-        fig.add_trace(go.Surface(
-            x=X_a, y=Y_a, z=Z_a_rot, surfacecolor=np.full_like(Z_a_rot, rh_pct),
-            colorscale=[[0, "#38bdf8"], [1, "#38bdf8"]], showscale=False, opacity=0.20,
-            hovertemplate=f"<b>Headspace Air</b><br>RH: {rh_pct:.1f}% | Temp: {temp_C:.1f} °C<extra></extra>",
+        fig.add_trace(go.Mesh3d(**grain_kwargs))
+
+        air_lbl = f"<b>Headspace Air</b><br>RH: {rh_pct:.1f}% | Temp: {temp_C:.1f} °C"
+        fig.add_trace(go.Mesh3d(
+            x=ax, y=ay, z=az, i=i_a, j=j_a, k=k_a,
+            color="#38bdf8", opacity=0.20,
+            hovertext=[air_lbl] * len(ax), hoverinfo="text",
+            name="Headspace Air",
         ))
-        z_top = float(max(Z_g_rot.max(), Z_a_rot.max()))
+
+        z_top = float(max(gz.max(), az.max()))
         probe_z, cone_z = z_top + 0.16, z_top + 0.28
 
     fig.add_trace(go.Scatter3d(
@@ -508,6 +571,7 @@ def make_3d_container_twin(rh_pct: float, temp_C: float, mq_delta_V: float, emc_
         marker=dict(size=7, color="#f8fafc", line=dict(color=status_hex, width=3)),
         text=[f"DHT22+MQ135 ({rh_pct:.1f}% RH | {temp_C:.1f}°C)"],
         textposition="top center", textfont=dict(color="#e2e8f0", size=11),
+        hoverinfo="text",
         name="Sensor Node",
     ))
 
@@ -537,6 +601,7 @@ def make_3d_container_twin(rh_pct: float, temp_C: float, mq_delta_V: float, emc_
 # 3. NON-BLOCKING SQLITE STORAGE & BIDIRECTIONAL ESP32 WI-FI API
 # ==============================================================================
 def _connect_db() -> sqlite3.Connection:
+    """Open SQLite connection with a 10 s busy timeout for safe concurrent access."""
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.execute("PRAGMA busy_timeout=10000;")
     return conn
@@ -565,6 +630,7 @@ def init_db() -> None:
 
 
 def _insert_telemetry_row(row_tuple: tuple) -> None:
+    """Insert one telemetry packet into SQLite (invoked off the asyncio loop via run.io_bound)."""
     with _connect_db() as conn:
         conn.execute("""
             INSERT INTO telemetry (
@@ -859,6 +925,7 @@ def _update_plot(plot_el: ui.plotly, fig: go.Figure) -> None:
 # ==============================================================================
 @ui.page("/")
 def main_page() -> None:
+    """Build static native desktop layout and wire non-blocking in-place live updates."""
     ui.dark_mode().enable()
     ui.add_head_html("""
         <style>
@@ -1284,6 +1351,7 @@ def main_page() -> None:
     # 6. IN-PLACE UPDATE FUNCTIONS & EVENT WIRING
     # ==========================================================================
     def _sync_select_options(sel: ui.select, new_opts: list[str], target_val: str) -> None:
+        """Update dropdown options/value without re-triggering user change handlers."""
         if list(sel.options) != new_opts or sel.value != target_val:
             state["syncing_ui"] = True
             try:
@@ -1292,6 +1360,7 @@ def main_page() -> None:
                 state["syncing_ui"] = False
 
     def update_board_tab(force: bool = False) -> None:
+        """Refresh fleet cards only when telemetry version, crop filter, or mute state changes."""
         latest = state["latest"]
         if latest.empty:
             return
@@ -1311,6 +1380,7 @@ def main_page() -> None:
             render_board_cards.refresh()
 
     def update_telemetry_tab(force: bool = False) -> None:
+        """Update gauges, summary metrics, and synchronized time-series plot in place."""
         df = state["df"]
         if df.empty:
             return
@@ -1447,6 +1517,7 @@ def main_page() -> None:
         return sim_RH, sim_T, mq_delta_V, sim_emc, sim_status, (fan_live_on or state["sim_aeration"]), crop
 
     def update_twin_tab(force_3d: bool = False) -> None:
+        """Redraw the 3D Digital Twin WebGL plot only when sensor state, CAD, or angles change."""
         res = update_twin_metrics_and_controls()
         if res is None:
             return
@@ -1486,6 +1557,7 @@ def main_page() -> None:
         state["twin_debounce_timer"] = ui.timer(0.15, _fire, once=True)
 
     async def update_ml_tab(force: bool = False) -> None:
+        """Update Live RF inference cards or cached 18-fold LOCO-CV confusion matrices."""
         df = state["df"]
         if df.empty:
             return
@@ -1529,6 +1601,7 @@ def main_page() -> None:
             _update_plot(ml_loco_imp_plot, f_imp)
 
     async def update_active_tab(force: bool = False) -> None:
+        """Dispatch update only to the currently visible tab."""
         tab = state["active_tab"]
         if tab == "board":
             update_board_tab(force=force)
