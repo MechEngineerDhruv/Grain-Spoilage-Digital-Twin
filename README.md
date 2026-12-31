@@ -12,11 +12,10 @@
 
 A bidirectional **cyber-physical Digital Twin** for post-harvest grain storage monitoring and automated spoilage mitigation—engineered for **groundnut** and **green gram**. The system links an ESP32 hardware sensor/actuator edge node to a standalone Windows desktop hub featuring ASABE D245.6 moisture sorption physics, live 3D CAD Ansys Turbo contour mapping, two-stage spoilage classification (transparent rules vs. Random Forest ML), and closed-loop aeration fan control.
 
-<!-- 
 <p align="center">
-  <img src="images/screenshot1.png" width="500" alt="First Image">
+  <img src="Real_Hardware_1.jpg" width="500" alt="Real Prototype Hardware View 1">
+  <img src="Real_Hardware_2.jpg" width="500" alt="Real Prototype Hardware View 2">
 </p>
--->
 
 ---
 
