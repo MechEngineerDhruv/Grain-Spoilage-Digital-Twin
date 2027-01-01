@@ -64,7 +64,12 @@ This project bridges physical sensing and virtual modeling inside a closed-loop 
 
 ## 3. Hardware Schematic, BOM & Pinout
 
+### 3D CAD Model
+
+![Full_Assembled_Model_Rendering](Full_Assembled_Model_Rendering.jpg)
+
 ### System Wiring Schematic
+
 ![Main System Schematic](Main_Schematics.jpg)
 
 ### Bill of Materials (BOM)
