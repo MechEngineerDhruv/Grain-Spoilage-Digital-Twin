@@ -90,9 +90,9 @@ CHANGELOG / REVISION HISTORY
 // ==============================================================================
 // 0. WI-FI, SERVER & NODE CONFIGURATION (UPDATE BEFORE FLASHING)
 // ==============================================================================
-const char* WIFI_SSID  = "WIFI_SSID"; // Change to your WiFi SSID
-const char* WIFI_PASS  = "WIFI_PASSWORD"; // Change to your WiFi Password
-const char* SERVER_URL = "http://192.168.0.112:5000/telemetry";  // Match IP shown in NiceGUI header
+const char* WIFI_SSID  = "Puni iPhone"; // Change to your WiFi SSID
+const char* WIFI_PASS  = "7795707147"; // Change to your WiFi Password
+const char* SERVER_URL = "http://172.20.10.2:5000/telemetry";  // Match IP shown in NiceGUI header
 
 const char* CONTAINER_ID   = "GN_HIGH_01";
 const char* CROP_TYPE      = "groundnut";   // "groundnut" or "green_gram"
